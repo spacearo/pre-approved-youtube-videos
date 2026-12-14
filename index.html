@@ -252,9 +252,8 @@
     #apiPlayerContainer {
       position: absolute;
       left: -9999px;
-      top: 0;
       width: 210px;
-      height: 180px;
+      height: 200px;
       overflow: hidden;
     }
 
@@ -407,11 +406,8 @@
         <h3>Update approved videos</h3>
 
         <p class="help">
-          Download a fresh JSON export whenever you
-          change your YouTube playlist, then import it here.
-
-          Your videos will update immediately without
-          requiring GitHub edits.
+          Export the full video range with video IDs and titles.
+          Import the JSON file here to load the whole list when YouTube sync is blocked.
         </p>
 
 
@@ -488,7 +484,7 @@
             target="_blank"
             rel="noopener noreferrer">
 
-            get json here if needed?
+            Export playlist to JSON
 
           </a>
 
@@ -502,31 +498,15 @@
         </p>
 
 
-        <!-- OPTIONAL AUTOMATIC SYNC -->
-
+        <!-- OPTIONAL YOUTUBE SYNC -->
         <details>
-
-          <summary>
-            Optional automatic sync
-          </summary>
-
+          <summary>Sync directly from YouTube</summary>
           <p class="help">
-            Try YouTube's original playlist API when
-            it's not blocked.
-
-            Imported videos remain available if
-            the API cannot connect.
+            If sync is blocked or videos are missing, import the full playlist JSON.
           </p>
-
-          <button
-            id="syncButton"
-            type="button">
-
-            Try automatic sync
-
-          </button>
-
+          <button id="syncButton" type="button">Try YouTube sync</button>
         </details>
+        <p id="syncStatus" class="status" role="status"></p>
 
       </div>
 
@@ -537,17 +517,7 @@
 </main>
 
 
-<!-- HIDDEN YOUTUBE API PLAYER -->
-
-<div
-  id="apiPlayerContainer"
-  aria-hidden="true">
-
-  <div id="apiPlayer"></div>
-
-</div>
-
-
+<div id="apiPlayerContainer" aria-hidden="true"></div>
 
 <script>
 
@@ -566,8 +536,6 @@ const PLAYLIST_URL =
 const STORAGE_KEY =
   "approvedPlaylistData_" + PLAYLIST_ID;
 
-const FALLBACK_COUNT = 200;
-
 const EMBED_BASE =
   "https://www.youtube-nocookie.com/embed/";
 
@@ -580,9 +548,7 @@ let videos = [];
 
 let selectedIndex = 0;
 
-let apiPlayer = null;
-
-let apiLoading = false;
+let playlistRevision = 0;
 
 
 const byId = id =>
@@ -760,21 +726,24 @@ function setStatus(message) {
 ====================================== */
 
 function persist() {
-
   try {
-
-    localStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify(videos)
-    );
-
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(videos));
+    return true;
   } catch (error) {
-
-    byId("importStatus").textContent =
-      "Imported for this session, but browser storage is unavailable.";
-
+    return false;
   }
+}
 
+function loadVideos(updated) {
+  videos = updated;
+  playlistRevision++;
+  const saved = persist();
+
+  byId("search").value = "";
+  selectedIndex = 0;
+  renderPlaylist();
+  selectVideo(0);
+  return saved;
 }
 
 
@@ -813,45 +782,8 @@ function restore() {
 ====================================== */
 
 function playerURL(index) {
-
-  if (videos[index]) {
-
-    const params = new URLSearchParams({
-
-      list: PLAYLIST_ID,
-
-      playsinline: "1",
-
-      rel: "0"
-
-    });
-
-    return (
-      EMBED_BASE +
-      encodeURIComponent(videos[index].id) +
-      "?" +
-      params
-    );
-
-  }
-
-
-  // Fallback when metadata is unavailable.
-
-  const params = new URLSearchParams({
-
-    list: PLAYLIST_ID,
-
-    index: String(index),
-
-    playsinline: "1",
-
-    rel: "0"
-
-  });
-
-  return EMBED_BASE + "videoseries?" + params;
-
+  const params = new URLSearchParams({ playsinline: "1", rel: "0" });
+  return EMBED_BASE + encodeURIComponent(videos[index].id) + "?" + params;
 }
 
 
@@ -864,8 +796,7 @@ function selectVideo(
   scrollToSelection = false
 ) {
 
-  const count =
-    videos.length || FALLBACK_COUNT;
+  const count = videos.length;
 
   if (
     !Number.isInteger(index) ||
@@ -883,11 +814,10 @@ function selectVideo(
     playerURL(index);
 
   byId("currentVideo").textContent =
-    videos[index]
+    `Video ${index + 1} of ${count}: ${videos[index].title}`;
 
-      ? `Video ${index + 1} of ${count}: ${videos[index].title}`
-
-      : `Video ${index + 1} of ${count} (playlist metadata unavailable)`;
+  byId("previousButton").disabled = index === 0;
+  byId("nextButton").disabled = index === count - 1;
 
 
   document.querySelectorAll(
@@ -942,10 +872,12 @@ function renderPlaylist() {
     .trim()
     .toLowerCase();
 
-  const count =
-    videos.length || FALLBACK_COUNT;
+  const count = videos.length;
 
   byId("videoNumber").max = count;
+  byId("videoNumber").disabled = count === 0;
+  byId("jumpButton").disabled = count === 0;
+  byId("search").disabled = count === 0;
 
   let matches = 0;
 
@@ -961,9 +893,7 @@ function renderPlaylist() {
 
     const video = videos[index];
 
-    const title =
-      video?.title ||
-      `Video ${index + 1}`;
+    const title = video.title || `Video ${index + 1}`;
 
     if (
       term &&
@@ -993,22 +923,12 @@ function renderPlaylist() {
     );
 
 
-    if (video) {
-
-      const img =
-        document.createElement("img");
-
-      img.src = video.thumbnail;
-
-      img.alt = "";
-
-      img.loading = "lazy";
-
-      img.className = "thumbnail";
-
-      button.appendChild(img);
-
-    }
+    const img = document.createElement("img");
+    img.src = video.thumbnail;
+    img.alt = "";
+    img.loading = "lazy";
+    img.className = "thumbnail";
+    button.appendChild(img);
 
 
     const info =
@@ -1030,9 +950,7 @@ function renderPlaylist() {
 
     meta.className = "video-meta";
 
-    meta.textContent = video
-      ? `#${index + 1}`
-      : `#${index + 1} · thumbnail unavailable`;
+    meta.textContent = `#${index + 1}`;
 
 
     info.append(heading, meta);
@@ -1066,7 +984,7 @@ function renderPlaylist() {
             term ? ` · ${matches} matches` : ""
           }.`
 
-        : "No saved video IDs yet. Import JSON for thumbnails and reliable video selection."
+        : "Import playlist JSON or sync from YouTube to search and jump to videos."
 
     );
 
@@ -1107,29 +1025,20 @@ async function importJSON(event) {
   try {
 
     const data = JSON.parse(
-      await file.text()
+      (await file.text()).replace(/^\uFEFF/, "")
     );
 
     const imported =
       normalizeExport(data);
 
-    videos = imported;
-
-    persist();
-
-    byId("search").value = "";
-
-    selectedIndex = 0;
-
-    renderPlaylist();
-
-    selectVideo(0);
+    const saved = loadVideos(imported);
 
     const stamp =
       new Date().toLocaleString();
 
     byId("importStatus").textContent =
-      `Imported ${videos.length} videos from ${file.name} on ${stamp}. Saved on this device.`;
+      `Imported ${videos.length} videos from ${file.name} on ${stamp}. ` +
+      (saved ? "Saved on this device." : "Available for this session only.");
 
   } catch (error) {
 
@@ -1146,250 +1055,111 @@ async function importJSON(event) {
 
 
 /* ======================================
-   OPTIONAL AUTOMATIC YOUTUBE SYNC
+   LOAD THE FULL YOUTUBE PLAYLIST
 ====================================== */
 
-function tryAutomaticSync() {
+function syncPlaylist() {
+  const button = byId("syncButton");
+  const status = byId("syncStatus");
+  if (button.disabled) return;
 
-  if (apiLoading) {
+  button.disabled = true;
+  status.textContent = "Trying YouTube sync…";
+  const startingRevision = playlistRevision;
+  const container = byId("apiPlayerContainer");
+  const mount = document.createElement("div");
+  container.replaceChildren(mount);
 
-    setStatus(
-      "Already trying automatic sync…"
-    );
+  let player;
+  let pollTimer;
+  let script;
+  let finished = false;
 
-    return;
-
+  function finish(message) {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timeout);
+    clearInterval(pollTimer);
+    script?.remove();
+    if (window.onYouTubeIframeAPIReady === initialize) {
+      delete window.onYouTubeIframeAPIReady;
+    }
+    player?.destroy();
+    container.replaceChildren();
+    button.disabled = false;
+    status.textContent = message;
   }
 
-  apiLoading = true;
+  const unavailable = "YouTube sync is unavailable. Import a full playlist JSON to update the list.";
+  const timeout = setTimeout(() => finish(unavailable), 12000);
 
-  setStatus(
-    "Trying YouTube's original playlist API…"
-  );
+  function readPlaylist(target) {
+    if (finished) return;
+    const ids = target.getPlaylist();
+    if (!Array.isArray(ids) || !ids.length || !ids.every(validId)) return;
+
+    if (playlistRevision !== startingRevision) {
+      finish("Kept the playlist you just imported.");
+      return;
+    }
+
+    if (ids.length === videos.length && ids.every((id, index) => id === videos[index].id)) {
+      finish(`YouTube returned the same ${ids.length} videos. Import the full JSON if videos are missing.`);
+      return;
+    }
+
+    // The IFrame API supplies IDs without a total count or a page token.
+    // Keep the saved list if any of its entries are missing from the result.
+    const remaining = new Map();
+    for (const id of ids) {
+      remaining.set(id, (remaining.get(id) || 0) + 1);
+    }
+    for (const { id } of videos) {
+      const count = remaining.get(id) || 0;
+      if (count === 0) {
+        finish(`Sync returned ${ids.length} videos. Kept your ${videos.length} saved videos. Import a full JSON export to update them.`);
+        return;
+      }
+      remaining.set(id, count - 1);
+    }
+
+    const existing = new Map(videos.map(video => [video.id, video]));
+    const updated = normalizeExport(ids.map(id => existing.get(id) || id));
+    const saved = loadVideos(updated);
+    const storageStatus = saved ? "" : "Available for this session only. ";
+    finish(`Sync loaded ${updated.length} videos. ${storageStatus}Import the full JSON if videos are missing.`);
+  }
+
+  function initialize() {
+    if (finished) return;
+    try {
+      player = new window.YT.Player(mount, {
+        width: "210",
+        height: "200",
+        playerVars: { listType: "playlist", list: PLAYLIST_ID, controls: 0 },
+        events: {
+          onReady: event => {
+            if (finished) return;
+            event.target.cuePlaylist({ listType: "playlist", list: PLAYLIST_ID });
+            pollTimer = setInterval(() => readPlaylist(event.target), 500);
+          },
+          onError: () => finish(unavailable)
+        }
+      });
+    } catch {
+      finish(unavailable);
+    }
+  }
 
   if (window.YT?.Player) {
-
-    initializeApi();
-
-    return;
-
+    initialize();
+  } else {
+    window.onYouTubeIframeAPIReady = initialize;
+    script = document.createElement("script");
+    script.src = "https://www.youtube.com/iframe_api";
+    script.onerror = () => finish(unavailable);
+    document.head.appendChild(script);
   }
-
-
-  const script =
-    document.createElement("script");
-
-  script.src =
-    "https://www.youtube.com/iframe_api";
-
-
-  script.onerror = () => {
-
-    apiLoading = false;
-
-    setStatus(
-      "API blocked. Your imported videos are still available."
-    );
-
-  };
-
-
-  document.head.appendChild(script);
-
-
-  setTimeout(() => {
-
-    if (
-      apiLoading &&
-      !apiPlayer
-    ) {
-
-      apiLoading = false;
-
-      setStatus(
-        "The API did not respond. Your imported videos are still available."
-      );
-
-    }
-
-  }, 12000);
-
-}
-
-
-/* ======================================
-   INITIALIZE YOUTUBE IFRAME API
-====================================== */
-
-window.onYouTubeIframeAPIReady =
-  () => initializeApi();
-
-
-function initializeApi() {
-
-  if (apiPlayer) {
-
-    readApiIds();
-
-    return;
-
-  }
-
-
-  apiPlayer = new YT.Player(
-    "apiPlayer",
-    {
-
-      width: "210",
-
-      height: "180",
-
-      playerVars: {
-
-        listType: "playlist",
-
-        list: PLAYLIST_ID,
-
-        controls: 0
-
-      },
-
-      events: {
-
-        onReady: event => {
-
-          event.target.cuePlaylist({
-
-            listType: "playlist",
-
-            list: PLAYLIST_ID
-
-          });
-
-
-          let attempts = 0;
-
-
-          const timer = setInterval(
-            () => {
-
-              readApiIds();
-
-              if (++attempts >= 12) {
-
-                clearInterval(timer);
-
-                apiLoading = false;
-
-              }
-
-            },
-            1000
-          );
-
-        },
-
-
-        onError: () => {
-
-          apiLoading = false;
-
-          setStatus(
-            "Automatic sync failed. Imported videos remain available."
-          );
-
-        }
-
-      }
-
-    }
-  );
-
-}
-
-
-/* ======================================
-   READ VIDEO IDS FROM YOUTUBE
-====================================== */
-
-function readApiIds() {
-
-  try {
-
-    const ids =
-      apiPlayer?.getPlaylist?.();
-
-    if (
-      !Array.isArray(ids) ||
-      !ids.length ||
-      !ids.every(validId)
-    ) {
-
-      return;
-
-    }
-
-
-    const oldTitles = new Map(
-      videos.map(v => [
-        v.id,
-        v.title
-      ])
-    );
-
-
-    const updated = ids.map(
-      (id, i) => ({
-
-        id,
-
-        title:
-          oldTitles.get(id) ||
-          `Video ${i + 1}`,
-
-        thumbnail:
-          `https://i.ytimg.com/vi/${id}/mqdefault.jpg`
-
-      })
-    );
-
-
-    if (
-      JSON.stringify(
-        updated.map(v => v.id)
-      ) ===
-      JSON.stringify(
-        videos.map(v => v.id)
-      )
-    ) {
-
-      return;
-
-    }
-
-
-    videos = updated;
-
-    persist();
-
-    selectedIndex = 0;
-
-    renderPlaylist();
-
-    selectVideo(0);
-
-    byId("importStatus").textContent =
-      `Automatically retrieved ${videos.length} video IDs.`;
-
-  } catch (error) {
-
-    console.warn(
-      "Playlist API error",
-      error
-    );
-
-  }
-
 }
 
 
@@ -1456,10 +1226,7 @@ byId("videoNumber").addEventListener(
 );
 
 
-byId("syncButton").addEventListener(
-  "click",
-  tryAutomaticSync
-);
+byId("syncButton").addEventListener("click", syncPlaylist);
 
 
 /* ======================================
@@ -1483,15 +1250,14 @@ restore();
 // Display saved thumbnails immediately.
 renderPlaylist();
 
-// Load the first approved video.
-selectVideo(0);
-
-// Automatically attempt to update the playlist
-// whenever the website opens.
-//
-// If YouTube is blocked, the saved videos remain
-// available without needing to import JSON.
-tryAutomaticSync();
+if (videos.length) {
+  selectVideo(0);
+} else {
+  byId("currentVideo").textContent = "Import your playlist JSON to choose a video.";
+  byId("previousButton").disabled = true;
+  byId("nextButton").disabled = true;
+  syncPlaylist();
+}
 
 </script>
 
