@@ -130,7 +130,8 @@
     }
 
     input[type=number],
-    input[type=search] {
+    input[type=search],
+    input[type=password] {
       background: #10192d;
       color: white;
       font: inherit;
@@ -247,14 +248,6 @@
       color: #80e3a6;
       font-size: 14px;
       margin-top: 10px;
-    }
-
-    #apiPlayerContainer {
-      position: absolute;
-      left: -9999px;
-      width: 210px;
-      height: 200px;
-      overflow: hidden;
     }
 
     @media(max-width: 780px) {
@@ -500,13 +493,22 @@
 
         <!-- OPTIONAL YOUTUBE SYNC -->
         <details>
-          <summary>Sync directly from YouTube</summary>
+          <summary>Sync full YouTube playlist</summary>
           <p class="help">
-            If sync is blocked or videos are missing, import the full playlist JSON.
+            Pause your blocker and sync on the device you watch on. Once the list is
+            saved, turn the blocker back on. The API key is used only for this sync.
           </p>
-          <button id="syncButton" type="button">Try YouTube sync</button>
+          <form id="syncForm" class="import-actions">
+            <label for="apiKey">YouTube Data API key</label>
+            <input id="apiKey" type="password" required autocomplete="off" spellcheck="false">
+            <button id="syncButton" type="submit">Sync all videos</button>
+          </form>
+          <p class="help">
+            <a href="https://developers.google.com/youtube/data/getting-started"
+               target="_blank" rel="noopener noreferrer">How to create an API key</a>
+          </p>
+          <p id="syncStatus" class="status" role="status"></p>
         </details>
-        <p id="syncStatus" class="status" role="status"></p>
 
       </div>
 
@@ -516,8 +518,6 @@
 
 </main>
 
-
-<div id="apiPlayerContainer" aria-hidden="true"></div>
 
 <script>
 
@@ -1058,107 +1058,128 @@ async function importJSON(event) {
    LOAD THE FULL YOUTUBE PLAYLIST
 ====================================== */
 
-function syncPlaylist() {
+async function fetchPlaylist(apiKey, existingVideos, reportProgress) {
+  const url = new URL("https://youtube.googleapis.com/youtube/v3/playlistItems");
+  url.search = new URLSearchParams({
+    key: apiKey,
+    playlistId: PLAYLIST_ID,
+    part: "snippet",
+    maxResults: "50",
+    fields: "nextPageToken,pageInfo(totalResults),items(id,snippet(title,resourceId(videoId)))"
+  });
+
+  const previousTitles = new Map(existingVideos.map(({ id, title }) => [id, title]));
+  const seenTokens = new Set();
+  const seenItems = new Set();
+  const entries = [];
+  let total;
+  let skipped = 0;
+  let pageToken;
+
+  do {
+    if (pageToken) url.searchParams.set("pageToken", pageToken);
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20000);
+    let page;
+    try {
+      const response = await fetch(url, { signal: controller.signal, cache: "no-store" });
+      if (!response.ok) {
+        if (response.status === 404) {
+          throw new Error("YouTube could not find the approved playlist. Check that it is public or unlisted.");
+        }
+        throw new Error(`YouTube returned HTTP ${response.status}. Check your API key and that YouTube Data API v3 is enabled.`);
+      }
+      page = await response.json();
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    const pageTotal = page?.pageInfo?.totalResults;
+    if (!Array.isArray(page?.items) || !Number.isInteger(pageTotal) || pageTotal < 0) {
+      throw new Error("YouTube returned an incomplete playlist response.");
+    }
+
+    total ??= pageTotal;
+    if (total !== pageTotal) {
+      throw new Error("The playlist changed during sync. Try again.");
+    }
+
+    for (const item of page.items) {
+      if (!item?.id || seenItems.has(item.id)) {
+        throw new Error("YouTube returned a missing or repeated playlist item. Try again.");
+      }
+      seenItems.add(item.id);
+
+      const videoId = item.snippet?.resourceId?.videoId;
+      if (!validId(videoId)) {
+        skipped++;
+        continue;
+      }
+
+      const title = item.snippet?.title?.trim();
+      const unavailableTitle = !title || title === "Private video" || title === "Deleted video";
+      entries.push({ videoId, title: unavailableTitle ? previousTitles.get(videoId) || title : title });
+    }
+
+    reportProgress(seenItems.size, total);
+    pageToken = page.nextPageToken;
+    if (pageToken) {
+      if (typeof pageToken !== "string" || seenTokens.has(pageToken)) {
+        throw new Error("YouTube repeated a playlist page. Try again.");
+      }
+      seenTokens.add(pageToken);
+    }
+  } while (pageToken);
+
+  if (seenItems.size !== total) {
+    throw new Error(`YouTube returned ${seenItems.size} of ${total} items. Try again.`);
+  }
+
+  return { updated: normalizeExport(entries), skipped };
+}
+
+async function syncPlaylist(event) {
+  event.preventDefault();
   const button = byId("syncButton");
-  const status = byId("syncStatus");
   if (button.disabled) return;
 
-  button.disabled = true;
-  status.textContent = "Trying YouTube sync…";
-  const startingRevision = playlistRevision;
-  const container = byId("apiPlayerContainer");
-  const mount = document.createElement("div");
-  container.replaceChildren(mount);
-
-  let player;
-  let pollTimer;
-  let script;
-  let finished = false;
-
-  function finish(message) {
-    if (finished) return;
-    finished = true;
-    clearTimeout(timeout);
-    clearInterval(pollTimer);
-    script?.remove();
-    if (window.onYouTubeIframeAPIReady === initialize) {
-      delete window.onYouTubeIframeAPIReady;
-    }
-    player?.destroy();
-    container.replaceChildren();
-    button.disabled = false;
-    status.textContent = message;
+  const input = byId("apiKey");
+  const status = byId("syncStatus");
+  const apiKey = input.value.trim();
+  if (!apiKey) {
+    status.textContent = "Enter a YouTube Data API key.";
+    return;
   }
 
-  const unavailable = "YouTube sync is unavailable. Import a full playlist JSON to update the list.";
-  const timeout = setTimeout(() => finish(unavailable), 12000);
+  const startingRevision = playlistRevision;
+  button.disabled = true;
+  input.value = "";
+  status.textContent = "Connecting to YouTube…";
 
-  function readPlaylist(target) {
-    if (finished) return;
-    const ids = target.getPlaylist();
-    if (!Array.isArray(ids) || !ids.length || !ids.every(validId)) return;
+  try {
+    const { updated, skipped } = await fetchPlaylist(apiKey, videos, (count, total) => {
+      status.textContent = `Read ${count} of ${total} playlist entries…`;
+    });
 
     if (playlistRevision !== startingRevision) {
-      finish("Kept the playlist you just imported.");
+      status.textContent = "Kept the playlist you just imported.";
       return;
     }
 
-    if (ids.length === videos.length && ids.every((id, index) => id === videos[index].id)) {
-      finish(`YouTube returned the same ${ids.length} videos. Import the full JSON if videos are missing.`);
-      return;
-    }
-
-    // The IFrame API supplies IDs without a total count or a page token.
-    // Keep the saved list if any of its entries are missing from the result.
-    const remaining = new Map();
-    for (const id of ids) {
-      remaining.set(id, (remaining.get(id) || 0) + 1);
-    }
-    for (const { id } of videos) {
-      const count = remaining.get(id) || 0;
-      if (count === 0) {
-        finish(`Sync returned ${ids.length} videos. Kept your ${videos.length} saved videos. Import a full JSON export to update them.`);
-        return;
-      }
-      remaining.set(id, count - 1);
-    }
-
-    const existing = new Map(videos.map(video => [video.id, video]));
-    const updated = normalizeExport(ids.map(id => existing.get(id) || id));
     const saved = loadVideos(updated);
-    const storageStatus = saved ? "" : "Available for this session only. ";
-    finish(`Sync loaded ${updated.length} videos. ${storageStatus}Import the full JSON if videos are missing.`);
-  }
-
-  function initialize() {
-    if (finished) return;
-    try {
-      player = new window.YT.Player(mount, {
-        width: "210",
-        height: "200",
-        playerVars: { listType: "playlist", list: PLAYLIST_ID, controls: 0 },
-        events: {
-          onReady: event => {
-            if (finished) return;
-            event.target.cuePlaylist({ listType: "playlist", list: PLAYLIST_ID });
-            pollTimer = setInterval(() => readPlaylist(event.target), 500);
-          },
-          onError: () => finish(unavailable)
-        }
-      });
-    } catch {
-      finish(unavailable);
-    }
-  }
-
-  if (window.YT?.Player) {
-    initialize();
-  } else {
-    window.onYouTubeIframeAPIReady = initialize;
-    script = document.createElement("script");
-    script.src = "https://www.youtube.com/iframe_api";
-    script.onerror = () => finish(unavailable);
-    document.head.appendChild(script);
+    const skippedStatus = skipped ? ` Skipped ${skipped} entries that had no valid video ID.` : "";
+    const saveStatus = saved
+      ? "Saved on this device. You can turn your blocker back on."
+      : "Browser storage was unavailable. Keep this tab open to use the list.";
+    status.textContent = `Synced ${updated.length} videos.${skippedStatus} ${saveStatus}`;
+  } catch (error) {
+    const explanation = error.name === "AbortError" || error instanceof TypeError
+      ? "Check your connection and pause your blocker before syncing."
+      : error.message;
+    status.textContent = `Could not sync. Your saved list is safe. ${explanation}`;
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -1226,7 +1247,7 @@ byId("videoNumber").addEventListener(
 );
 
 
-byId("syncButton").addEventListener("click", syncPlaylist);
+byId("syncForm").addEventListener("submit", syncPlaylist);
 
 
 /* ======================================
@@ -1253,10 +1274,9 @@ renderPlaylist();
 if (videos.length) {
   selectVideo(0);
 } else {
-  byId("currentVideo").textContent = "Import your playlist JSON to choose a video.";
+  byId("currentVideo").textContent = "Sync or import your playlist to choose a video.";
   byId("previousButton").disabled = true;
   byId("nextButton").disabled = true;
-  syncPlaylist();
 }
 
 </script>
